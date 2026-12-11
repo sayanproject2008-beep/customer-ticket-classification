@@ -5,8 +5,14 @@ import os
 # 1. ENVIRONMENT SETUP
 # ==========================================
 
+# Force TensorFlow to use CPU instead of GPU
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["TF_USE_LEGACY_KERAS"] = "1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+
+# Limit TensorFlow thread usage
+os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
+os.environ["TF_NUM_INTEROP_THREADS"] = "1"
 
 import joblib
 import tensorflow as tf
@@ -18,15 +24,30 @@ from transformers import (
     TFAutoModelForSequenceClassification
 )
 
+# Explicitly disable GPU
+try:
+    tf.config.set_visible_devices([], "GPU")
+except RuntimeError:
+    pass
+
+# Limit TensorFlow threads
+try:
+    tf.config.threading.set_intra_op_parallelism_threads(1)
+    tf.config.threading.set_inter_op_parallelism_threads(1)
+except RuntimeError:
+    pass
+
 
 # ==========================================
 # 2. FLASK APPLICATION
 # ==========================================
 
-app = Flask(__name__)
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+app = Flask(
+    __name__,
+    template_folder="templates"
+)
 
 
 # ==========================================
@@ -35,14 +56,15 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 REPO_ID = "sayan2008/customer-ticket-bert"
 
-ENCODER_PATH = os.path.join(BASE_DIR, "label_encoder.pkl")
+ENCODER_PATH = os.path.join(
+    BASE_DIR,
+    "label_encoder.pkl"
+)
 
 
 # ==========================================
 # 4. LOAD TRAINED MODEL COMPONENTS
 # ==========================================
-
-REPO_ID = "sayan2008/customer-ticket-bert"
 
 print("Loading BERT Tokenizer from Hugging Face...")
 
@@ -52,15 +74,17 @@ tokenizer = AutoTokenizer.from_pretrained(
 
 print("Loading BERT Model from Hugging Face...")
 
-model = TFAutoModelForSequenceClassification.from_pretrained(
-    REPO_ID
-)
+with tf.device("/CPU:0"):
+    model = TFAutoModelForSequenceClassification.from_pretrained(
+        REPO_ID
+    )
 
 print("Loading Label Encoder...")
 
 label_encoder = joblib.load(ENCODER_PATH)
 
 print("All Model Components Loaded Successfully!")
+
 
 # ==========================================
 # 5. TEXT PREPROCESSING
@@ -115,6 +139,7 @@ def predict():
         if not isinstance(data, dict):
 
             return jsonify({
+                "success": False,
                 "error": "Invalid JSON input"
             }), 400
 
@@ -126,6 +151,7 @@ def predict():
         if not isinstance(subject, str) or not isinstance(body, str):
 
             return jsonify({
+                "success": False,
                 "error": "Subject and body must be text"
             }), 400
 
@@ -133,6 +159,7 @@ def predict():
         if not subject.strip() and not body.strip():
 
             return jsonify({
+                "success": False,
                 "error": "Ticket details cannot be empty"
             }), 400
 
@@ -148,33 +175,35 @@ def predict():
             return_tensors="tf"
         )
 
-        # BERT model prediction
-        outputs = model(
-            inputs,
-            training=False
-        )
+        # BERT model prediction on CPU
+        with tf.device("/CPU:0"):
 
-        # Extract logits
-        logits = outputs.logits
+            outputs = model(
+                inputs,
+                training=False
+            )
 
-        # Convert logits into probabilities
-        probabilities = tf.nn.softmax(
-            logits,
-            axis=-1
-        )
+            # Extract logits
+            logits = outputs.logits
 
-        # Get predicted class index
-        predicted_id = int(
-            tf.argmax(
-                probabilities,
+            # Convert logits into probabilities
+            probabilities = tf.nn.softmax(
+                logits,
                 axis=-1
-            )[0].numpy()
-        )
+            )
 
-        # Get confidence score
-        confidence = float(
-            probabilities[0, predicted_id].numpy()
-        )
+            # Get predicted class index
+            predicted_id = int(
+                tf.argmax(
+                    probabilities,
+                    axis=-1
+                )[0].numpy()
+            )
+
+            # Get confidence score
+            confidence = float(
+                probabilities[0, predicted_id].numpy()
+            )
 
         # Convert predicted ID into queue label
         predicted_queue = label_encoder.inverse_transform(
