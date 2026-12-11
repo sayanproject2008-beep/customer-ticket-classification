@@ -5,8 +5,10 @@ import os
 # 1. ENVIRONMENT SETUP
 # ==========================================
 
-# Force TensorFlow to use CPU instead of GPU
+# Force TensorFlow to use CPU
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
+# TensorFlow configuration
 os.environ["TF_USE_LEGACY_KERAS"] = "1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
@@ -18,22 +20,17 @@ import joblib
 import tensorflow as tf
 
 from flask import Flask, request, jsonify, render_template
-
 from transformers import (
     AutoTokenizer,
     TFAutoModelForSequenceClassification
 )
 
-# Explicitly disable GPU
+from threading import Lock
+
+
+# Disable GPU explicitly
 try:
     tf.config.set_visible_devices([], "GPU")
-except RuntimeError:
-    pass
-
-# Limit TensorFlow threads
-try:
-    tf.config.threading.set_intra_op_parallelism_threads(1)
-    tf.config.threading.set_inter_op_parallelism_threads(1)
 except RuntimeError:
     pass
 
@@ -46,12 +43,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app = Flask(
     __name__,
-    template_folder="templates"
+    template_folder=os.path.join(BASE_DIR, "templates")
 )
 
 
 # ==========================================
-# 3. MODEL PATHS
+# 3. MODEL CONFIGURATION
 # ==========================================
 
 REPO_ID = "sayan2008/customer-ticket-bert"
@@ -61,29 +58,66 @@ ENCODER_PATH = os.path.join(
     "label_encoder.pkl"
 )
 
+# Model components will load only when required
+tokenizer = None
+model = None
+label_encoder = None
+
+model_lock = Lock()
+
 
 # ==========================================
-# 4. LOAD TRAINED MODEL COMPONENTS
+# 4. LOAD MODEL COMPONENTS
 # ==========================================
 
-print("Loading BERT Tokenizer from Hugging Face...")
+def load_model():
 
-tokenizer = AutoTokenizer.from_pretrained(
-    REPO_ID
-)
+    global tokenizer, model, label_encoder
 
-print("Loading BERT Model from Hugging Face...")
+    # Return if already loaded
+    if (
+        tokenizer is not None
+        and model is not None
+        and label_encoder is not None
+    ):
+        return
 
-with tf.device("/CPU:0"):
-    model = TFAutoModelForSequenceClassification.from_pretrained(
-        REPO_ID
-    )
+    with model_lock:
 
-print("Loading Label Encoder...")
+        # Check again after acquiring lock
+        if (
+            tokenizer is not None
+            and model is not None
+            and label_encoder is not None
+        ):
+            return
 
-label_encoder = joblib.load(ENCODER_PATH)
+        print("Loading BERT Tokenizer...")
 
-print("All Model Components Loaded Successfully!")
+        new_tokenizer = AutoTokenizer.from_pretrained(
+            REPO_ID
+        )
+
+        print("Loading BERT Model...")
+
+        with tf.device("/CPU:0"):
+
+            new_model = TFAutoModelForSequenceClassification.from_pretrained(
+                REPO_ID
+            )
+
+        print("Loading Label Encoder...")
+
+        new_label_encoder = joblib.load(
+            ENCODER_PATH
+        )
+
+        # Assign after successful loading
+        tokenizer = new_tokenizer
+        model = new_model
+        label_encoder = new_label_encoder
+
+        print("All Model Components Loaded Successfully!")
 
 
 # ==========================================
@@ -118,9 +152,15 @@ def home():
 def health():
 
     return jsonify({
+
         "status": "healthy",
+
         "model_loaded": model is not None,
-        "tokenizer_loaded": tokenizer is not None
+
+        "tokenizer_loaded": tokenizer is not None,
+
+        "label_encoder_loaded": label_encoder is not None
+
     }), 200
 
 
@@ -163,10 +203,13 @@ def predict():
                 "error": "Ticket details cannot be empty"
             }), 400
 
+        # Load model when prediction is requested
+        load_model()
+
         # Preprocess text
         text = preprocess_text(subject, body)
 
-        # Tokenize input text
+        # Tokenize input
         inputs = tokenizer(
             text,
             max_length=128,
@@ -175,15 +218,14 @@ def predict():
             return_tensors="tf"
         )
 
-        # BERT model prediction on CPU
+        # Model prediction on CPU
         with tf.device("/CPU:0"):
 
             outputs = model(
-                inputs,
+                **inputs,
                 training=False
             )
 
-            # Extract logits
             logits = outputs.logits
 
             # Convert logits into probabilities
@@ -230,8 +272,11 @@ def predict():
         app.logger.exception("Prediction failed")
 
         return jsonify({
+
             "success": False,
+
             "error": "An internal prediction error occurred"
+
         }), 500
 
 
@@ -243,7 +288,9 @@ def predict():
 def page_not_found(error):
 
     return jsonify({
+
         "error": "Requested endpoint not found"
+
     }), 404
 
 
